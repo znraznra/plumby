@@ -1,0 +1,6 @@
+{
+  "name": "Plumby!",
+  "description": "100% offline tactile canal-and-pipe routing puzzle game by znraznra with real-time hydro flow, slidable tracks, brass couplings, and pressure gates.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
