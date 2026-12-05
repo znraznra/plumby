@@ -63,6 +63,28 @@ jobs:
             mkdir -p "${{ runner.temp }}/signing"
             RELEASE_KEYSTORE="${{ runner.temp }}/signing/my-upload-key.jks"
             printf '%s' "$KEYSTORE_BASE64" | tr -d '\r\n ' | base64 --decode > "$RELEASE_KEYSTORE"
+
+            # app/build.gradle.kts expects keyAlias = "upload". If the provided keystore uses
+            # a different alias, auto-detect it and rename the entry on this temporary runner copy.
+            if ! keytool -J-Duser.language=en -list -keystore "$RELEASE_KEYSTORE" -storepass "$STORE_PASSWORD" -alias upload >/dev/null 2>&1; then
+              SOURCE_ALIAS="$(keytool -J-Duser.language=en -list -v -keystore "$RELEASE_KEYSTORE" -storepass "$STORE_PASSWORD" 2>/dev/null | awk '
+                /^Alias name: / { alias = substr($0, 13) }
+                /^Entry type: .*KeyEntry/ { print alias; exit }
+              ')"
+              if [ -n "$SOURCE_ALIAS" ]; then
+                echo "Normalizing release keystore alias '$SOURCE_ALIAS' -> 'upload' on temporary copy."
+                keytool -J-Duser.language=en -changealias \
+                  -alias "$SOURCE_ALIAS" \
+                  -destalias "upload" \
+                  -keystore "$RELEASE_KEYSTORE" \
+                  -storepass "$STORE_PASSWORD" \
+                  -keypass "$KEY_PASSWORD"
+              else
+                echo "::error::No PrivateKeyEntry alias found in release keystore (and alias 'upload' is missing)."
+                exit 1
+              fi
+            fi
+
             echo "KEYSTORE_PATH=$RELEASE_KEYSTORE" >> "$GITHUB_ENV"
             echo "HAS_RELEASE_SIGNING=true" >> "$GITHUB_ENV"
           else
