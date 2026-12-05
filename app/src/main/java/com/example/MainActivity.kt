@@ -184,6 +184,7 @@ private fun PlumbyApp(
                                 route = AppRoute.GAME
                             },
                             onDiscardSession = repository::clearActiveSession,
+                            onClaimDailyHints = { repository.claimDailyHintBonus() },
                             onOpenSettings = {
                                 route = AppRoute.SETTINGS
                             }
@@ -196,6 +197,9 @@ private fun PlumbyApp(
                             themeMode = progress.settings.themeMode,
                             hapticsEnabled = progress.settings.hapticsEnabled,
                             soundEnabled = progress.settings.soundEffectsEnabled,
+                            hintCount = progress.hintCount,
+                            canClaimDailyHint = progress.canClaimDailyHint,
+                            starsTowardNextHint = progress.starsTowardNextHint,
                             feedbackController = feedbackController,
                             onBack = {
                                 gameViewModel.pauseToMenu()
@@ -206,6 +210,12 @@ private fun PlumbyApp(
                             onUndo = gameViewModel::undoLastMove,
                             onRestart = gameViewModel::restartStage,
                             onHint = gameViewModel::showHint,
+                            onClaimDailyHints = { repository.claimDailyHintBonus() },
+                            onPlayPracticeBasin = {
+                                val practiceSeed = abs(System.nanoTime() xor 0x6D2B79F5L)
+                                gameViewModel.startLevel(0, activeMode, customSeed = practiceSeed)
+                            },
+                            onSetPausedForDialog = gameViewModel::setPausedForDialog,
                             onSwitchMode = { nextMode ->
                                 activeMode = nextMode
                                 gameViewModel.switchMode(nextMode)

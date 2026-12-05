@@ -29,6 +29,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.Undo
+import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.FastForward
@@ -87,6 +88,9 @@ fun GameScreen(
     themeMode: AppThemeMode,
     hapticsEnabled: Boolean,
     soundEnabled: Boolean,
+    hintCount: Int,
+    canClaimDailyHint: Boolean,
+    starsTowardNextHint: Int,
     feedbackController: FeedbackController,
     onBack: () -> Unit,
     onRotateTile: (Int) -> Boolean,
@@ -94,6 +98,9 @@ fun GameScreen(
     onUndo: () -> Boolean,
     onRestart: () -> Unit,
     onHint: () -> Boolean,
+    onClaimDailyHints: () -> Boolean,
+    onPlayPracticeBasin: () -> Unit,
+    onSetPausedForDialog: (Boolean) -> Unit,
     onSwitchMode: (GameMode) -> Unit,
     onOpenValveNow: () -> Unit,
     onSetSurge: (Boolean) -> Unit,
@@ -103,11 +110,16 @@ fun GameScreen(
 
     val view = LocalView.current
     var showWonDialog by remember(uiState.levelNumber, uiState.seed) { mutableStateOf(false) }
+    var showHintWorkshop by remember(uiState.levelNumber, uiState.seed) { mutableStateOf(false) }
     var lastObservedPhase by remember(uiState.levelNumber, uiState.seed, uiState.mode) {
         mutableStateOf(uiState.phase)
     }
     var lastObservedWetCount by remember(uiState.levelNumber, uiState.seed, uiState.mode) {
         mutableIntStateOf(uiState.flowSummary.wetCount)
+    }
+
+    LaunchedEffect(showHintWorkshop) {
+        onSetPausedForDialog(showHintWorkshop)
     }
 
     DisposableEffect(Unit) {
@@ -253,8 +265,18 @@ fun GameScreen(
                             ActiveHintBanner(hint = uiState.hint)
                             BottomActionBar(
                                 uiState = uiState,
+                                hintCount = hintCount,
                                 onHint = {
-                                    if (onHint()) playUiFeedback()
+                                    if (hintCount <= 0) {
+                                        playUiFeedback()
+                                        showHintWorkshop = true
+                                    } else if (onHint()) {
+                                        playUiFeedback()
+                                    }
+                                },
+                                onOpenHintWorkshop = {
+                                    playUiFeedback()
+                                    showHintWorkshop = true
                                 },
                                 onSwitchMode = {
                                     playUiFeedback()
@@ -319,8 +341,18 @@ fun GameScreen(
                         ActiveHintBanner(hint = uiState.hint)
                         BottomActionBar(
                             uiState = uiState,
+                            hintCount = hintCount,
                             onHint = {
-                                if (onHint()) playUiFeedback()
+                                if (hintCount <= 0) {
+                                    playUiFeedback()
+                                    showHintWorkshop = true
+                                } else if (onHint()) {
+                                    playUiFeedback()
+                                }
+                            },
+                            onOpenHintWorkshop = {
+                                playUiFeedback()
+                                showHintWorkshop = true
                             },
                             onSwitchMode = {
                                 playUiFeedback()
@@ -334,7 +366,21 @@ fun GameScreen(
         }
     }
 
-    if (uiState.phase == PlayPhase.WON && showWonDialog) {
+    if (showHintWorkshop) {
+        HintWorkshopDialog(
+            hintCount = hintCount,
+            canClaimDaily = canClaimDailyHint,
+            starsTowardNextHint = starsTowardNextHint,
+            onClaimDaily = {
+                if (onClaimDailyHints()) playSlideFeedback()
+            },
+            onPlayPracticeBasin = {
+                showHintWorkshop = false
+                onPlayPracticeBasin()
+            },
+            onDismiss = { showHintWorkshop = false }
+        )
+    } else if (uiState.phase == PlayPhase.WON && showWonDialog) {
         StageWonDialog(
             uiState = uiState,
             onReplay = {
@@ -687,11 +733,14 @@ private fun ActiveHintBanner(hint: HintSuggestion?) {
 @Composable
 private fun BottomActionBar(
     uiState: GameUiState,
+    hintCount: Int,
     onHint: () -> Unit,
+    onOpenHintWorkshop: () -> Unit,
     onSwitchMode: () -> Unit
 ) {
     val isRecharging = uiState.hintCooldownRemainingMs > 0L
-    val canTriggerHint = !isRecharging && uiState.phase != PlayPhase.WON && uiState.phase != PlayPhase.SPILLED
+    val isActiveStage = uiState.phase != PlayPhase.WON && uiState.phase != PlayPhase.SPILLED
+    val canPressHintButton = isActiveStage && (hintCount <= 0 || (!isRecharging && uiState.hint == null))
     val totalCooldown = uiState.hintCooldownTotalMs.coerceAtLeast(1L)
     val rechargeFraction = if (isRecharging) {
         (1f - uiState.hintCooldownRemainingMs.toFloat() / totalCooldown).coerceIn(0f, 1f)
@@ -702,11 +751,12 @@ private fun BottomActionBar(
 
     Row(
         modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(10.dp)
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically
     ) {
         OutlinedButton(
             onClick = onHint,
-            enabled = canTriggerHint,
+            enabled = canPressHintButton,
             shape = RoundedCornerShape(14.dp),
             contentPadding = PaddingValues(0.dp),
             modifier = Modifier
@@ -718,7 +768,7 @@ private fun BottomActionBar(
                 modifier = Modifier.fillMaxSize(),
                 contentAlignment = Alignment.Center
             ) {
-                if (isRecharging) {
+                if (isRecharging && hintCount > 0) {
                     Box(
                         modifier = Modifier
                             .fillMaxHeight()
@@ -730,21 +780,41 @@ private fun BottomActionBar(
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.Center,
-                    modifier = Modifier.padding(horizontal = 12.dp)
+                    modifier = Modifier.padding(horizontal = 10.dp)
                 ) {
                     Icon(
-                        imageVector = if (isRecharging) Icons.Rounded.HourglassTop else Icons.Rounded.Lightbulb,
+                        imageVector = if (isRecharging && hintCount > 0) Icons.Rounded.HourglassTop else Icons.Rounded.Lightbulb,
                         contentDescription = null,
-                        tint = if (isRecharging) MaterialTheme.colorScheme.onSurfaceVariant else BrassGold,
+                        tint = if (isRecharging || hintCount <= 0) MaterialTheme.colorScheme.onSurfaceVariant else BrassGold,
                         modifier = Modifier.size(18.dp)
                     )
                     Spacer(modifier = Modifier.width(6.dp))
                     Text(
-                        text = if (isRecharging) "Hint (${secsLeft}s)" else "Hint",
-                        maxLines = 1
+                        text = when {
+                            hintCount <= 0 -> "Get Hints (0)"
+                            isRecharging -> "Hint (${secsLeft}s)"
+                            uiState.hint != null -> "Hint Active"
+                            else -> "Hint · $hintCount"
+                        },
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
             }
+        }
+
+        IconButton(
+            onClick = onOpenHintWorkshop,
+            enabled = isActiveStage,
+            modifier = Modifier
+                .size(48.dp)
+                .testTag("earn_hints_button")
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.Add,
+                contentDescription = "Earn more hints",
+                tint = BrassGold
+            )
         }
 
         FilledTonalButton(
@@ -808,6 +878,33 @@ private fun StageWonDialog(
                             tint = if (s <= uiState.starsEarned) BrassLight else MaterialTheme.colorScheme.outline.copy(alpha = 0.35f),
                             modifier = Modifier.size(34.dp)
                         )
+                    }
+                }
+
+                if (uiState.hintsEarnedOnWin > 0) {
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = BrassGold.copy(alpha = 0.16f),
+                        border = BorderStroke(1.dp, BrassGold.copy(alpha = 0.55f))
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Lightbulb,
+                                contentDescription = null,
+                                tint = BrassGold,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = "+${uiState.hintsEarnedOnWin} ${if (uiState.hintsEarnedOnWin == 1) "Hint" else "Hints"} Earned!",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.Bold,
+                                color = BrassGold
+                            )
+                        }
                     }
                 }
 

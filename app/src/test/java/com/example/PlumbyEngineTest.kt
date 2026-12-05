@@ -144,7 +144,7 @@ class PlumbyEngineTest {
 
     @OptIn(ExperimentalCoroutinesApi::class)
     @Test
-    fun `hint highlights optimal rotation and enforces recharge cooldown timer`() {
+    fun `hint highlights optimal rotation, decrements balance, and enforces recharge cooldown timer`() {
         val dispatcher = UnconfinedTestDispatcher()
         Dispatchers.setMain(dispatcher)
         try {
@@ -155,29 +155,41 @@ class PlumbyEngineTest {
                 val repo = ProgressRepository(ds, scope)
                 val vm = GameViewModel(repo)
 
+                assertEquals(ProgressRepository.DEFAULT_STARTING_HINTS, repo.state.value.hintCount)
+
                 vm.startLevel(levelNumber = 1, mode = GameMode.BLUEPRINT)
                 val initial = vm.uiState.value
                 assertEquals(0L, initial.hintCooldownRemainingMs)
 
-                // First hint succeeds and starts cooldown timer
+                // First hint succeeds, decrements balance, and starts cooldown timer
                 assertTrue(vm.showHint())
+                assertEquals(ProgressRepository.DEFAULT_STARTING_HINTS - 1, repo.state.value.hintCount)
                 val afterFirst = vm.uiState.value
                 val firstHint = afterFirst.hint
                 assertNotNull(firstHint)
                 assertTrue(firstHint!!.rotationsNeeded >= 1 || firstHint.slideTargetCell != -1)
                 assertEquals(GameViewModel.HINT_COOLDOWN_MS, afterFirst.hintCooldownRemainingMs)
 
-                // Immediate second hint is blocked by recharge timer
+                // Immediate second hint is blocked while active / recharging
                 assertFalse(vm.showHint())
 
-                // If hinted tile is a rotation with multiple taps needed, first tap decrements rotationsNeeded
-                if (firstHint.slideTargetCell == -1 && firstHint.rotationsNeeded > 1) {
-                    val expectedAfterOneTap = firstHint.rotationsNeeded - 1
-                    assertTrue(vm.rotateTile(firstHint.primaryCell))
-                    val afterTap = vm.uiState.value.hint
-                    assertNotNull(afterTap)
-                    assertEquals(firstHint.primaryCell, afterTap!!.primaryCell)
-                    assertEquals(expectedAfterOneTap, afterTap.rotationsNeeded)
+                // Resolve the hinted move completely
+                if (firstHint.slideTargetCell != -1) {
+                    assertTrue(vm.slideTile(firstHint.primaryCell, firstHint.slideTargetCell))
+                } else {
+                    if (firstHint.rotationsNeeded > 1) {
+                        val expectedAfterOneTap = firstHint.rotationsNeeded - 1
+                        assertTrue(vm.rotateTile(firstHint.primaryCell))
+                        val afterTap = vm.uiState.value.hint
+                        assertNotNull(afterTap)
+                        assertEquals(firstHint.primaryCell, afterTap!!.primaryCell)
+                        assertEquals(expectedAfterOneTap, afterTap.rotationsNeeded)
+                        repeat(expectedAfterOneTap) {
+                            vm.rotateTile(firstHint.primaryCell)
+                        }
+                    } else {
+                        assertTrue(vm.rotateTile(firstHint.primaryCell))
+                    }
                 }
 
                 // Partial recharge still blocks hint
@@ -188,13 +200,107 @@ class PlumbyEngineTest {
                 // Complete recharge allows requesting next hint
                 vm.tickHintCooldownForTest(GameViewModel.HINT_COOLDOWN_MS)
                 assertEquals(0L, vm.uiState.value.hintCooldownRemainingMs)
-                if (vm.uiState.value.phase != PlayPhase.WON) {
+                if (vm.uiState.value.phase != PlayPhase.WON && vm.uiState.value.hint == null) {
                     assertTrue(vm.showHint())
                     assertEquals(GameViewModel.HINT_COOLDOWN_MS, vm.uiState.value.hintCooldownRemainingMs)
+                    assertEquals(ProgressRepository.DEFAULT_STARTING_HINTS - 2, repo.state.value.hintCount)
                 }
 
                 scope.coroutineContext[kotlinx.coroutines.Job]?.cancel()
                 scope.coroutineContext[kotlinx.coroutines.Job]?.join()
+            }
+        } finally {
+            Dispatchers.resetMain()
+        }
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun `hint cannot be used at zero balance and can be earned via daily check-in, milestones, and practice basins`() {
+        val dispatcher = UnconfinedTestDispatcher()
+        Dispatchers.setMain(dispatcher)
+        try {
+            runBlocking {
+                val dsFile = File(tempFolder.root, "plumby_hint_earn_test.preferences_pb")
+                val scope1 = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+                val ds1 = PreferenceDataStoreFactory.create(scope = scope1) { dsFile }
+                val repo1 = ProgressRepository(ds1, scope1)
+                val vm = GameViewModel(repo1)
+
+                vm.startLevel(levelNumber = 90, mode = GameMode.BLUEPRINT)
+
+                // Exhaust all 3 starter hints
+                repeat(ProgressRepository.DEFAULT_STARTING_HINTS) {
+                    vm.uiState.value.hint?.let { currentHint ->
+                        if (currentHint.slideTargetCell != -1) {
+                            vm.slideTile(currentHint.primaryCell, currentHint.slideTargetCell)
+                        } else {
+                            repeat(currentHint.rotationsNeeded) {
+                                vm.rotateTile(currentHint.primaryCell)
+                            }
+                        }
+                    }
+                    vm.tickHintCooldownForTest(GameViewModel.HINT_COOLDOWN_MS)
+                    assertTrue(vm.showHint())
+                }
+                assertEquals(0, repo1.state.value.hintCount)
+
+                // Clear active hint & cooldown; next hint request must fail at 0 hints
+                vm.uiState.value.hint?.let { active ->
+                    if (active.slideTargetCell != -1) {
+                        vm.slideTile(active.primaryCell, active.slideTargetCell)
+                    } else {
+                        repeat(active.rotationsNeeded) { vm.rotateTile(active.primaryCell) }
+                    }
+                }
+                vm.tickHintCooldownForTest(GameViewModel.HINT_COOLDOWN_MS)
+                assertFalse(vm.showHint())
+                assertEquals(0, repo1.state.value.hintCount)
+
+                // Daily Valve Check-In awards +2 once per day
+                val day = 20_500L
+                assertTrue(repo1.claimDailyHintBonus(todayEpochDay = day))
+                assertEquals(ProgressRepository.DAILY_HINT_BONUS, repo1.state.value.hintCount)
+                assertFalse(repo1.claimDailyHintBonus(todayEpochDay = day))
+                assertEquals(ProgressRepository.DAILY_HINT_BONUS, repo1.state.value.hintCount)
+
+                // Next day allows another daily claim
+                assertTrue(repo1.claimDailyHintBonus(todayEpochDay = day + 1L))
+                assertEquals(ProgressRepository.DAILY_HINT_BONUS * 2, repo1.state.value.hintCount)
+
+                // Campaign Star Milestone: 3 stars = +1 hint
+                val milestoneBonus = repo1.recordCompletion(levelNumber = 1, starsEarned = 3, moves = 4, elapsedSeconds = 10)
+                assertEquals(1, milestoneBonus)
+                assertEquals(1, repo1.state.value.claimedStarMilestones)
+
+                // Practice Random Basin (levelNumber = 0): +1 for <3 stars, +2 for 3 stars
+                assertEquals(1, repo1.recordCompletion(levelNumber = 0, starsEarned = 2, moves = 12, elapsedSeconds = 25))
+                assertEquals(2, repo1.recordCompletion(levelNumber = 0, starsEarned = 3, moves = 6, elapsedSeconds = 15))
+
+                val expectedFinalHints = (ProgressRepository.DAILY_HINT_BONUS * 2) + 1 + 1 + 2
+                assertEquals(expectedFinalHints, repo1.state.value.hintCount)
+
+                delay(250)
+                scope1.coroutineContext[kotlinx.coroutines.Job]?.cancel()
+                scope1.coroutineContext[kotlinx.coroutines.Job]?.join()
+
+                // Verify persistence across DataStore reload
+                val scope2 = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+                val ds2 = PreferenceDataStoreFactory.create(scope = scope2) { dsFile }
+                val repo2 = ProgressRepository(ds2, scope2)
+                var loaded = repo2.state.value
+                for (attempt in 0 until 40) {
+                    if (loaded.isLoaded) break
+                    delay(25)
+                    loaded = repo2.state.value
+                }
+                assertTrue(loaded.isLoaded)
+                assertEquals(expectedFinalHints, loaded.hintCount)
+                assertEquals(1, loaded.claimedStarMilestones)
+                assertEquals(day + 1L, loaded.lastDailyHintDay)
+
+                scope2.coroutineContext[kotlinx.coroutines.Job]?.cancel()
+                scope2.coroutineContext[kotlinx.coroutines.Job]?.join()
             }
         } finally {
             Dispatchers.resetMain()

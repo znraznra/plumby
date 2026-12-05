@@ -33,6 +33,7 @@ import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.GridView
 import androidx.compose.material.icons.rounded.History
+import androidx.compose.material.icons.rounded.Lightbulb
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Settings
@@ -72,6 +73,7 @@ import com.example.data.ProgressSnapshot
 import com.example.data.SavedLevelSession
 import com.example.engine.GameMode
 import com.example.engine.Tier
+import com.example.ui.game.HintWorkshopDialog
 import com.example.ui.theme.BrassGold
 import com.example.ui.theme.BrassLight
 import com.example.ui.theme.HydroDeep
@@ -88,10 +90,12 @@ fun HomeScreen(
     onPlayRandomSeed: (Long) -> Unit,
     onResumeSession: (SavedLevelSession) -> Unit,
     onDiscardSession: () -> Unit,
+    onClaimDailyHints: () -> Boolean,
     onOpenSettings: () -> Unit
 ) {
     val nextLevel = progress.highestUnlockedLevel.coerceIn(1, Tier.TOTAL_CAMPAIGN_LEVELS)
     var selectedTierNumber by rememberSaveable { mutableStateOf(Tier.forLevel(nextLevel).number) }
+    var showHintWorkshop by rememberSaveable { mutableStateOf(false) }
     val activeTier = Tier.entries.first { it.number == selectedTierNumber }
     val tierLevels = rememberLevelList(activeTier)
 
@@ -154,11 +158,44 @@ fun HomeScreen(
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Surface(
                                 shape = RoundedCornerShape(20.dp),
-                                color = MaterialTheme.colorScheme.secondaryContainer,
-                                modifier = Modifier.padding(end = 6.dp)
+                                color = BrassGold.copy(alpha = 0.16f),
+                                border = BorderStroke(1.dp, BrassGold.copy(alpha = 0.5f)),
+                                modifier = Modifier
+                                    .padding(end = 6.dp)
+                                    .clip(RoundedCornerShape(20.dp))
+                                    .clickable { showHintWorkshop = true }
+                                    .testTag("home_hint_badge")
+                                    .semantics {
+                                        contentDescription = "${progress.hintCount} hints available, tap to earn more"
+                                    }
                             ) {
                                 Row(
-                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Lightbulb,
+                                        contentDescription = null,
+                                        tint = BrassGold,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text(
+                                        text = "${progress.hintCount}",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontWeight = FontWeight.Bold,
+                                        color = MaterialTheme.colorScheme.onBackground
+                                    )
+                                }
+                            }
+
+                            Surface(
+                                shape = RoundedCornerShape(20.dp),
+                                color = MaterialTheme.colorScheme.secondaryContainer,
+                                modifier = Modifier.padding(end = 4.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
                                     Icon(
@@ -429,6 +466,21 @@ fun HomeScreen(
                 }
             }
         }
+    }
+
+    if (showHintWorkshop) {
+        HintWorkshopDialog(
+            hintCount = progress.hintCount,
+            canClaimDaily = progress.canClaimDailyHint,
+            starsTowardNextHint = progress.starsTowardNextHint,
+            onClaimDaily = { onClaimDailyHints() },
+            onPlayPracticeBasin = {
+                showHintWorkshop = false
+                val randomSeed = abs(System.nanoTime() xor 0x51F7C23AL)
+                onPlayRandomSeed(randomSeed)
+            },
+            onDismiss = { showHintWorkshop = false }
+        )
     }
 }
 

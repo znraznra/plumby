@@ -8,6 +8,7 @@ import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.intPreferencesKey
+import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.example.engine.GameMode
@@ -70,9 +71,18 @@ data class ProgressSnapshot(
     val records: Map<Int, LevelRecord> = emptyMap(),
     val totalStars: Int = 0,
     val completedCount: Int = 0,
+    val hintCount: Int = ProgressRepository.DEFAULT_STARTING_HINTS,
+    val claimedStarMilestones: Int = 0,
+    val lastDailyHintDay: Long = -1L,
     val settings: PlayerSettings = PlayerSettings(),
     val savedSession: SavedLevelSession? = null
-)
+) {
+    val canClaimDailyHint: Boolean
+        get() = lastDailyHintDay != ProgressRepository.currentEpochDay()
+
+    val starsTowardNextHint: Int
+        get() = totalStars % ProgressRepository.STARS_PER_HINT_MILESTONE
+}
 
 class ProgressRepository(
     private val dataStore: DataStore<Preferences>,
@@ -83,6 +93,7 @@ class ProgressRepository(
     private val _state = MutableStateFlow(ProgressSnapshot())
     val state: StateFlow<ProgressSnapshot> = _state.asStateFlow()
 
+    private val pendingWrites = java.util.concurrent.atomic.AtomicInteger(0)
     private val writeChannel = Channel<suspend (MutablePreferences) -> Unit>(Channel.UNLIMITED)
 
     init {
@@ -91,21 +102,37 @@ class ProgressRepository(
                 if (err is IOException) emit(emptyPreferences()) else throw err
             }
             .onEach { prefs ->
-                _state.value = decodeSnapshot(prefs)
+                val decoded = decodeSnapshot(prefs)
+                _state.update { cur ->
+                    if (pendingWrites.get() == 0) {
+                        decoded
+                    } else if (!cur.isLoaded) {
+                        cur.copy(isLoaded = true)
+                    } else {
+                        cur
+                    }
+                }
             }
             .launchIn(scope)
 
         scope.launch {
             for (mutation in writeChannel) {
-                dataStore.edit { prefs ->
-                    mutation(prefs)
+                try {
+                    dataStore.edit { prefs ->
+                        mutation(prefs)
+                    }
+                } finally {
+                    pendingWrites.decrementAndGet()
                 }
             }
         }
     }
 
     private fun enqueueEdit(mutation: suspend (MutablePreferences) -> Unit) {
-        writeChannel.trySend(mutation)
+        pendingWrites.incrementAndGet()
+        if (!writeChannel.trySend(mutation).isSuccess) {
+            pendingWrites.decrementAndGet()
+        }
     }
 
     private fun decodeSnapshot(prefs: Preferences): ProgressSnapshot {
@@ -147,6 +174,9 @@ class ProgressRepository(
         )
 
         val session = prefs[KEY_ACTIVE_SESSION]?.let(::decodeSession)
+        val hintCount = (prefs[KEY_HINT_COUNT] ?: DEFAULT_STARTING_HINTS).coerceIn(0, MAX_HINT_COUNT)
+        val starMilestones = (prefs[KEY_STAR_MILESTONES] ?: (totalStars / STARS_PER_HINT_MILESTONE)).coerceAtLeast(0)
+        val lastDailyHintDay = prefs[KEY_LAST_DAILY_HINT_DAY] ?: -1L
 
         return ProgressSnapshot(
             isLoaded = true,
@@ -154,18 +184,25 @@ class ProgressRepository(
             records = records,
             totalStars = totalStars,
             completedCount = records.size,
+            hintCount = hintCount,
+            claimedStarMilestones = starMilestones,
+            lastDailyHintDay = lastDailyHintDay,
             settings = settings,
             savedSession = session
         )
     }
 
-    fun recordCompletion(levelNumber: Int, starsEarned: Int, moves: Int, elapsedSeconds: Int) {
+    fun recordCompletion(levelNumber: Int, starsEarned: Int, moves: Int, elapsedSeconds: Int): Int {
+        var hintsEarnedNow = 0
         _state.update { current ->
             val mutable = current.records.toMutableMap()
             var nextUnlocked = current.highestUnlockedLevel
+            var nextMilestones = current.claimedStarMilestones
+            val clampedStars = starsEarned.coerceIn(1, 3)
+
             if (levelNumber > 0) {
                 val prev = mutable[levelNumber]
-                val bestStars = maxOf(prev?.stars ?: 0, starsEarned.coerceIn(1, 3))
+                val bestStars = maxOf(prev?.stars ?: 0, clampedStars)
                 val bestMoves = if (prev == null || prev.bestMoves == 0) moves else minOf(prev.bestMoves, moves)
                 val bestTime = if (prev == null || prev.bestTimeSeconds == 0) elapsedSeconds else minOf(prev.bestTimeSeconds, elapsedSeconds)
 
@@ -180,12 +217,25 @@ class ProgressRepository(
                     (levelNumber + 1).coerceAtMost(Tier.TOTAL_CAMPAIGN_LEVELS)
                 )
             }
+
             val totalStars = mutable.values.sumOf { it.stars }
+            val totalMilestones = totalStars / STARS_PER_HINT_MILESTONE
+            if (levelNumber > 0 && totalMilestones > nextMilestones) {
+                hintsEarnedNow = totalMilestones - nextMilestones
+                nextMilestones = totalMilestones
+            } else if (levelNumber == 0) {
+                // Random Practice Basins reward +1 hint (+2 for 3-star Par clears)
+                hintsEarnedNow = if (clampedStars >= 3) 2 else 1
+            }
+
+            val nextHints = (current.hintCount + hintsEarnedNow).coerceIn(0, MAX_HINT_COUNT)
             val packed = encodeRecords(mutable)
 
             enqueueEdit { prefs ->
                 prefs[KEY_HIGHEST_UNLOCKED] = nextUnlocked
                 prefs[KEY_RECORDS_BLOB] = packed
+                prefs[KEY_HINT_COUNT] = nextHints
+                prefs[KEY_STAR_MILESTONES] = nextMilestones
                 prefs.remove(KEY_ACTIVE_SESSION)
             }
 
@@ -194,9 +244,61 @@ class ProgressRepository(
                 records = mutable,
                 totalStars = totalStars,
                 completedCount = mutable.size,
+                hintCount = nextHints,
+                claimedStarMilestones = nextMilestones,
                 savedSession = null
             )
         }
+        return hintsEarnedNow
+    }
+
+    fun consumeHint(): Boolean {
+        var consumed = false
+        _state.update { current ->
+            if (current.hintCount <= 0) {
+                current
+            } else {
+                consumed = true
+                val nextHints = current.hintCount - 1
+                enqueueEdit { prefs ->
+                    prefs[KEY_HINT_COUNT] = nextHints
+                }
+                current.copy(hintCount = nextHints)
+            }
+        }
+        return consumed
+    }
+
+    fun addHints(amount: Int) {
+        if (amount <= 0) return
+        _state.update { current ->
+            val nextHints = (current.hintCount + amount).coerceIn(0, MAX_HINT_COUNT)
+            enqueueEdit { prefs ->
+                prefs[KEY_HINT_COUNT] = nextHints
+            }
+            current.copy(hintCount = nextHints)
+        }
+    }
+
+    fun claimDailyHintBonus(todayEpochDay: Long = currentEpochDay()): Boolean {
+        var claimed = false
+        _state.update { current ->
+            if (current.lastDailyHintDay == todayEpochDay) {
+                current
+            } else {
+                claimed = true
+                val nextHints = (current.hintCount + DAILY_HINT_BONUS).coerceIn(0, MAX_HINT_COUNT)
+                enqueueEdit { prefs ->
+                    prefs[KEY_HINT_COUNT] = nextHints
+                    prefs[KEY_LAST_DAILY_HINT_DAY] = todayEpochDay
+                }
+                current.copy(
+                    hintCount = nextHints,
+                    lastDailyHintDay = todayEpochDay
+                )
+            }
+        }
+        return claimed
     }
 
     fun saveActiveSession(session: SavedLevelSession) {
@@ -242,6 +344,9 @@ class ProgressRepository(
                 records = emptyMap(),
                 totalStars = 0,
                 completedCount = 0,
+                hintCount = DEFAULT_STARTING_HINTS,
+                claimedStarMilestones = 0,
+                lastDailyHintDay = -1L,
                 savedSession = null
             )
         }
@@ -249,6 +354,9 @@ class ProgressRepository(
             prefs.remove(KEY_HIGHEST_UNLOCKED)
             prefs.remove(KEY_RECORDS_BLOB)
             prefs.remove(KEY_ACTIVE_SESSION)
+            prefs.remove(KEY_HINT_COUNT)
+            prefs.remove(KEY_STAR_MILESTONES)
+            prefs.remove(KEY_LAST_DAILY_HINT_DAY)
         }
     }
 
@@ -265,6 +373,13 @@ class ProgressRepository(
     }
 
     companion object {
+        const val DEFAULT_STARTING_HINTS = 3
+        const val MAX_HINT_COUNT = 99
+        const val STARS_PER_HINT_MILESTONE = 3
+        const val DAILY_HINT_BONUS = 2
+
+        fun currentEpochDay(): Long = System.currentTimeMillis() / 86_400_000L
+
         private val KEY_HIGHEST_UNLOCKED = intPreferencesKey("highest_unlocked_level")
         private val KEY_RECORDS_BLOB = stringPreferencesKey("records_blob")
         private val KEY_DEFAULT_MODE = stringPreferencesKey("default_mode")
@@ -273,6 +388,9 @@ class ProgressRepository(
         private val KEY_SOUND = booleanPreferencesKey("sound_fx")
         private val KEY_UNLOCK_ALL = booleanPreferencesKey("unlock_all")
         private val KEY_ACTIVE_SESSION = stringPreferencesKey("active_level_session")
+        private val KEY_HINT_COUNT = intPreferencesKey("hint_count")
+        private val KEY_STAR_MILESTONES = intPreferencesKey("claimed_star_milestones")
+        private val KEY_LAST_DAILY_HINT_DAY = longPreferencesKey("last_daily_hint_day")
 
         internal fun encodeSession(s: SavedLevelSession): String {
             return buildString(256) {

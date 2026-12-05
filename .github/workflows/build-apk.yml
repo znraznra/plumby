@@ -15,7 +15,7 @@ concurrency:
 
 jobs:
   build-apk:
-    name: Test & Build Debug APK
+    name: Test & Build APK
     runs-on: ubuntu-latest
 
     steps:
@@ -31,22 +31,27 @@ jobs:
       - name: Set up Android SDK
         uses: android-actions/setup-android@v4
         with:
-          packages: |
-            platform-tools
-            build-tools;36.0.0
-            platforms;android-36
-            platforms;android-36.1
+          packages: 'platform-tools build-tools;36.0.0 platforms;android-36'
+
+      - name: Install Android 36.1 platform if needed
+        run: |
+          yes | sdkmanager --licenses >/dev/null || true
+          sdkmanager "platforms;android-36.1" || true
 
       - name: Set up Gradle 9.3.1
         uses: gradle/actions/setup-gradle@v6
         with:
           gradle-version: '9.3.1'
 
-      - name: Prepare debug keystore
+      - name: Prepare signing keystores
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 || vars.KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD || vars.STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD || vars.KEY_PASSWORD }}
         run: |
           if [ ! -f debug.keystore ]; then
             if [ -f debug.keystore.base64 ]; then
-              base64 --decode debug.keystore.base64 > debug.keystore
+              printf '%s' "$(cat debug.keystore.base64)" | tr -d '\r\n ' | base64 --decode > debug.keystore
             else
               keytool -genkey -v -keystore debug.keystore -storepass android \
                 -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 \
@@ -54,16 +59,58 @@ jobs:
             fi
           fi
 
+          if [ -n "$KEYSTORE_BASE64" ] && [ -n "$STORE_PASSWORD" ] && [ -n "$KEY_PASSWORD" ]; then
+            mkdir -p "${{ runner.temp }}/signing"
+            RELEASE_KEYSTORE="${{ runner.temp }}/signing/my-upload-key.jks"
+            printf '%s' "$KEYSTORE_BASE64" | tr -d '\r\n ' | base64 --decode > "$RELEASE_KEYSTORE"
+            echo "KEYSTORE_PATH=$RELEASE_KEYSTORE" >> "$GITHUB_ENV"
+            echo "HAS_RELEASE_SIGNING=true" >> "$GITHUB_ENV"
+          else
+            echo "HAS_RELEASE_SIGNING=false" >> "$GITHUB_ENV"
+          fi
+
       - name: Run Plumby unit tests
-        run: gradle :app:testDebugUnitTest --tests "com.example.PlumbyEngineTest" --no-daemon --stacktrace
+        run: |
+          if [ -f ./gradlew ]; then
+            chmod +x ./gradlew
+            ./gradlew :app:testDebugUnitTest --tests "com.example.PlumbyEngineTest" --no-daemon --stacktrace
+          else
+            gradle :app:testDebugUnitTest --tests "com.example.PlumbyEngineTest" --no-daemon --stacktrace
+          fi
 
       - name: Build Debug APK
-        run: gradle :app:assembleDebug --no-daemon --stacktrace
+        run: |
+          if [ -f ./gradlew ]; then
+            ./gradlew :app:assembleDebug --no-daemon --stacktrace
+          else
+            gradle :app:assembleDebug --no-daemon --stacktrace
+          fi
+
+      - name: Build Signed Release APK
+        if: env.HAS_RELEASE_SIGNING == 'true'
+        env:
+          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD || vars.STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD || vars.KEY_PASSWORD }}
+        run: |
+          if [ -f ./gradlew ]; then
+            ./gradlew :app:assembleRelease --no-daemon --stacktrace
+          else
+            gradle :app:assembleRelease --no-daemon --stacktrace
+          fi
 
       - name: Upload Debug APK artifact
         uses: actions/upload-artifact@v6
         with:
           name: plumby-debug-apk
           path: app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload Signed Release APK artifact
+        if: env.HAS_RELEASE_SIGNING == 'true'
+        uses: actions/upload-artifact@v6
+        with:
+          name: plumby-release-apk
+          path: app/build/outputs/apk/release/*.apk
           if-no-files-found: error
           retention-days: 30

@@ -69,6 +69,8 @@ data class GameUiState(
         isWon = false
     ),
     val starsEarned: Int = 0,
+    val hintsEarnedOnWin: Int = 0,
+    val isPaused: Boolean = false,
     val hint: HintSuggestion? = null,
     val hintCooldownRemainingMs: Long = 0L,
     val hintCooldownTotalMs: Long = GameViewModel.HINT_COOLDOWN_MS,
@@ -141,6 +143,8 @@ class GameViewModel(
             leakMask = solver.leakMask.copyOf(total),
             flowSummary = summary,
             starsEarned = 0,
+            hintsEarnedOnWin = 0,
+            isPaused = false,
             hint = null,
             hintCooldownRemainingMs = 0L,
             hintCooldownTotalMs = HINT_COOLDOWN_MS,
@@ -208,6 +212,8 @@ class GameViewModel(
             leakMask = solver.leakMask.copyOf(total),
             flowSummary = summary,
             starsEarned = 0,
+            hintsEarnedOnWin = 0,
+            isPaused = false,
             hint = null,
             hintCooldownRemainingMs = session.hintCooldownRemainingMs.coerceIn(0L, HINT_COOLDOWN_MS),
             hintCooldownTotalMs = HINT_COOLDOWN_MS,
@@ -277,6 +283,22 @@ class GameViewModel(
         _uiState.update {
             it.copy(
                 isSurgeActive = active,
+                flowDistance = activeFlowDistance,
+                flowAnchorNanos = nowNanos,
+                flowSpeedTilesPerSec = nextSpeed
+            )
+        }
+    }
+
+    fun setPausedForDialog(paused: Boolean) {
+        val cur = _uiState.value
+        if (cur.isPaused == paused) return
+        val nowNanos = System.nanoTime()
+        lastFlowSyncNanos = nowNanos
+        val nextSpeed = if (paused) 0f else flowSpeedFor(cur.mode, cur.phase, cur.tier, cur.isSurgeActive)
+        _uiState.update {
+            it.copy(
+                isPaused = paused,
                 flowDistance = activeFlowDistance,
                 flowAnchorNanos = nowNanos,
                 flowSpeedTilesPerSec = nextSpeed
@@ -376,9 +398,12 @@ class GameViewModel(
         val bp = blueprint ?: return false
         val cur = _uiState.value
         if (cur.phase == PlayPhase.WON || cur.phase == PlayPhase.SPILLED) return false
+        if (cur.hint != null) return false
         if (cur.hintCooldownRemainingMs > 0L) return false
+        if (repository.state.value.hintCount <= 0) return false
 
         val suggestion = computeOptimalHint(bp, cur) ?: return false
+        if (!repository.consumeHint()) return false
         _uiState.update {
             it.copy(
                 hint = suggestion,
@@ -549,12 +574,15 @@ class GameViewModel(
             summary.spillCellIndex != -1
         val wonNow = !spilledNow && summary.isWon
         val stars = if (wonNow) computeStars(nextMoves, cur.parMoves) else 0
-        if (wonNow) {
+        val hintsEarned = if (wonNow) {
             tickerJob?.cancel()
             repository.recordCompletion(cur.levelNumber, stars, nextMoves, cur.elapsedSeconds)
-        } else if (spilledNow) {
-            tickerJob?.cancel()
-            repository.clearActiveSession()
+        } else {
+            if (spilledNow) {
+                tickerJob?.cancel()
+                repository.clearActiveSession()
+            }
+            0
         }
 
         val nextPhase = when {
@@ -594,6 +622,7 @@ class GameViewModel(
                 flowSummary = summary,
                 phase = nextPhase,
                 starsEarned = if (wonNow) stars else state.starsEarned,
+                hintsEarnedOnWin = if (wonNow) hintsEarned else state.hintsEarnedOnWin,
                 hint = nextHint,
                 boardRevision = state.boardRevision + 1L
             )
@@ -618,6 +647,11 @@ class GameViewModel(
                 if (cur.phase == PlayPhase.WON || cur.phase == PlayPhase.SPILLED) break
 
                 val nowNanos = System.nanoTime()
+                if (cur.isPaused) {
+                    lastTickNanos = nowNanos
+                    lastFlowSyncNanos = nowNanos
+                    continue
+                }
                 val realDtMs = ((nowNanos - lastTickNanos) / 1_000_000L).coerceIn(1L, 250L)
                 val dtSec = ((nowNanos - lastFlowSyncNanos) / 1_000_000_000f).coerceIn(0f, 0.25f)
                 lastTickNanos = nowNanos
@@ -762,12 +796,15 @@ class GameViewModel(
         val nextSpeed = if (spilled || won) 0f else speed
 
         val stars = if (won) computeStars(cur.moves, cur.parMoves) else 0
-        if (won) {
+        val hintsEarned = if (won) {
             tickerJob?.cancel()
             repository.recordCompletion(cur.levelNumber, stars, cur.moves, elapsedSeconds)
-        } else if (spilled) {
-            tickerJob?.cancel()
-            repository.clearActiveSession()
+        } else {
+            if (spilled) {
+                tickerJob?.cancel()
+                repository.clearActiveSession()
+            }
+            0
         }
 
         _uiState.update { state ->
@@ -782,6 +819,7 @@ class GameViewModel(
                 flowSummary = summary,
                 phase = nextPhase,
                 starsEarned = if (won) stars else state.starsEarned,
+                hintsEarnedOnWin = if (won) hintsEarned else state.hintsEarnedOnWin,
                 hintCooldownRemainingMs = nextCooldownMs,
                 boardRevision = state.boardRevision + 1L
             )
