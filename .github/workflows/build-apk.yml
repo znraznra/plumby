@@ -4,10 +4,12 @@ on:
   push:
     branches:
       - '**'
+    tags:
+      - 'v*'
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 concurrency:
   group: build-apk-${{ github.ref }}
@@ -136,3 +138,51 @@ jobs:
           path: app/build/outputs/apk/release/*.apk
           if-no-files-found: error
           retention-days: 30
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VERSION_NAME="$(grep -E 'versionName[[:space:]]*=' app/build.gradle.kts | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/')"
+          VERSION_NAME="${VERSION_NAME:-1.0.0}"
+
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            RELEASE_TAG="${GITHUB_REF_NAME}"
+            RELEASE_TITLE="Plumby! ${RELEASE_TAG}"
+          else
+            RELEASE_TAG="v${VERSION_NAME}-build.${GITHUB_RUN_NUMBER}"
+            RELEASE_TITLE="Plumby! v${VERSION_NAME} (Build #${GITHUB_RUN_NUMBER})"
+          fi
+
+          ASSET_DIR="${{ runner.temp }}/release-assets"
+          mkdir -p "$ASSET_DIR"
+          RELEASE_FILES=()
+
+          RELEASE_APK="$(find app/build/outputs/apk/release -maxdepth 1 -name '*.apk' 2>/dev/null | head -n 1 || true)"
+          if [ -n "$RELEASE_APK" ] && [ -f "$RELEASE_APK" ]; then
+            OUT_RELEASE="$ASSET_DIR/plumby-v${VERSION_NAME}-release.apk"
+            cp "$RELEASE_APK" "$OUT_RELEASE"
+            RELEASE_FILES+=("$OUT_RELEASE")
+          fi
+
+          DEBUG_APK="$(find app/build/outputs/apk/debug -maxdepth 1 -name '*.apk' 2>/dev/null | head -n 1 || true)"
+          if [ -n "$DEBUG_APK" ] && [ -f "$DEBUG_APK" ]; then
+            OUT_DEBUG="$ASSET_DIR/plumby-v${VERSION_NAME}-debug.apk"
+            cp "$DEBUG_APK" "$OUT_DEBUG"
+            RELEASE_FILES+=("$OUT_DEBUG")
+          fi
+
+          if [ "${#RELEASE_FILES[@]}" -eq 0 ]; then
+            echo "::error::No APK files found to attach to GitHub Release."
+            exit 1
+          fi
+
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" "${RELEASE_FILES[@]}" --clobber
+          else
+            gh release create "$RELEASE_TAG" "${RELEASE_FILES[@]}" \
+              --target "$GITHUB_SHA" \
+              --title "$RELEASE_TITLE" \
+              --generate-notes \
+              --latest
+          fi
